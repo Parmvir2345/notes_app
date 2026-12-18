@@ -1,0 +1,1 @@
+<p style={styles.cardContent}>{note.content}</p>

@@ -217,6 +217,13 @@ export default function NotesApp() {
                 </div>
               </div>
               <p style={styles.cardContent}>{note.content}</p>
+              <p style={styles.cardDate}>
+  Created: {new Date(note.createdAt).toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    dateStyle: "medium",
+    timeStyle: "short",
+  })}
+</p>
             </div>
           ))
         )}
@@ -356,5 +363,10 @@ const styles = {
     whiteSpace: 'pre-wrap',
     lineHeight: '1.5',
     color: '#4b5563',
+  },
+  cardDate: {
+    margin: "12px 0",
+    fontSize: "12px",
+    color: '#9ca3af',
   },
 };
