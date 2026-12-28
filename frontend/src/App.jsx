@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 
 // Replace with your actual backend API endpoint
-const API_BASE_URL = 'http://localhost:5001/api/notes';
+const API_BASE_URL = '/api/notes';
 
 export default function NotesApp() {
   // --- State Management ---
