@@ -130,7 +130,7 @@ export default function NotesApp() {
   // --- Render ---
   return (
     <div style={styles.container}>
-      <h1 style={styles.header}>My Notes</h1>
+      <h1 style={styles.header}>My Notes 🚀</h1>
 
       {/* Error Banner */}
       {error && (
