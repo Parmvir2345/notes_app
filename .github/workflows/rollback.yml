@@ -1,0 +1,72 @@
+
+name: Notes App Manual Rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: "Enter the frontend release ID"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    name: Rollback Frontend on EC2
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate release ID
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          if [[ ! "$RELEASE_ID" =~ ^(release-A|[0-9a-f]{40})$ ]]; then
+            echo "Invalid release ID"
+            exit 1
+          fi
+
+      - name: Setup SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_PORT: ${{ secrets.EC2_PORT }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$EC2_SSH_KEY" | base64 --decode > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+          ssh-keyscan -p "$EC2_PORT" -H "$EC2_HOST" >> ~/.ssh/known_hosts
+
+      - name: Switch frontend release
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_PORT: ${{ secrets.EC2_PORT }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          ssh -i ~/.ssh/ec2_key -p "$EC2_PORT" "$EC2_USER@$EC2_HOST" \
+            "RELEASE_ID='$RELEASE_ID' bash -s" <<'REMOTE_SCRIPT'
+          set -Eeuo pipefail
+
+          RELEASE_DIR="/var/www/notes-app/releases/$RELEASE_ID"
+
+          if [ ! -f "$RELEASE_DIR/index.html" ]; then
+            echo "Release does not exist or is incomplete."
+            exit 1
+          fi
+
+          cd /var/www/notes-app
+
+          sudo ln -sfn "releases/$RELEASE_ID" current.next
+          sudo mv -Tf current.next current
+
+          echo "Rollback successful."
+          echo "Active frontend: $(readlink -f current)"
+          REMOTE_SCRIPT
+
+      - name: Verify website
+        run: |
+          sleep 3
+          curl -fsSI https://param.await.sbs
+
