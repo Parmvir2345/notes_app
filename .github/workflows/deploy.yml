@@ -24,6 +24,12 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
 
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
       - name: Setup SSH
         env:
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
@@ -35,7 +41,22 @@ jobs:
           chmod 600 ~/.ssh/ec2_key
           ssh-keyscan -p "$EC2_PORT" -H "$EC2_HOST" >> ~/.ssh/known_hosts
 
-      - name: Deploy application on EC2
+      - name: Copy frontend release
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_PORT: ${{ secrets.EC2_PORT }}
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          RELEASE_DIR="/var/www/notes-app/releases/$DEPLOY_SHA"
+
+          ssh -i ~/.ssh/ec2_key -p "$EC2_PORT" "$EC2_USER@$EC2_HOST" \
+            "sudo mkdir -p '$RELEASE_DIR' && sudo chown '$EC2_USER:$EC2_USER' '$RELEASE_DIR'"
+
+          scp -i ~/.ssh/ec2_key -P "$EC2_PORT" -r frontend/dist/. \
+            "$EC2_USER@$EC2_HOST:$RELEASE_DIR/"
+
+      - name: Deploy with automatic rollback
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
@@ -44,11 +65,44 @@ jobs:
         run: |
           ssh -i ~/.ssh/ec2_key -p "$EC2_PORT" "$EC2_USER@$EC2_HOST" \
             "DEPLOY_SHA='$DEPLOY_SHA' bash -s" <<'EOF'
-              set -e
+              set -Eeuo pipefail
 
               cd ~/notes_app
 
+              PREVIOUS_SHA=$(git rev-parse HEAD)
+              PREVIOUS_RELEASE=$(readlink -f /var/www/notes-app/current)
+
+              if [ ! -f "/var/www/notes-app/releases/$DEPLOY_SHA/index.html" ]; then
+                echo "New frontend release is incomplete."
+                exit 1
+              fi
+
+              rollback() {
+                trap - ERR
+                set +e
+
+                echo "Deployment failed. Restoring previous backend..."
+
+                cd ~/notes_app
+                git checkout --detach "$PREVIOUS_SHA"
+
+                cd backend
+                npm ci
+                npx prisma generate
+                pm2 restart notes-backend
+
+                echo "Restoring previous frontend release..."
+                sudo ln -sfn "$PREVIOUS_RELEASE" /var/www/notes-app/current.rollback
+                sudo mv -Tf /var/www/notes-app/current.rollback /var/www/notes-app/current
+
+                echo "Rollback attempted. Previous backend: $PREVIOUS_SHA"
+                echo "Previous frontend: $PREVIOUS_RELEASE"
+              }
+
+              trap rollback ERR
+
               git fetch origin main
+              git cat-file -e "$DEPLOY_SHA^{commit}"
               git checkout --detach "$DEPLOY_SHA"
 
               cd backend
@@ -56,9 +110,35 @@ jobs:
               npx prisma generate
               pm2 restart notes-backend
 
-              cd ../frontend
-              npm ci
-              npm run build
+              HEALTH_OK=false
 
-              sudo rsync -av dist/ /var/www/notes-app/
-          EOF
+              for attempt in $(seq 1 15); do
+                if response=$(curl -fsS http://127.0.0.1:5001/api/health); then
+                  if printf '%s' "$response" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"success"' &&
+                     printf '%s' "$response" | grep -Eq '"database"[[:space:]]*:[[:space:]]*"connected"'; then
+                    HEALTH_OK=true
+                    break
+                  fi
+                fi
+
+                sleep 2
+              done
+
+              if [ "$HEALTH_OK" != "true" ]; then
+                echo "Backend health check failed."
+                false
+              fi
+
+              echo "Backend and database health checks passed."
+
+              cd /var/www/notes-app
+
+              sudo ln -sfn "releases/$DEPLOY_SHA" current.next
+              sudo mv -Tf current.next current
+
+              trap - ERR
+
+              echo "Deployment successful."
+              echo "Backend commit: $DEPLOY_SHA"
+              echo "Active frontend: $(readlink -f current)"
+              EOF
