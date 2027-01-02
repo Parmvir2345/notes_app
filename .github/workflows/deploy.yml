@@ -64,81 +64,85 @@ jobs:
           DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           ssh -i ~/.ssh/ec2_key -p "$EC2_PORT" "$EC2_USER@$EC2_HOST" \
-            "DEPLOY_SHA='$DEPLOY_SHA' bash -s" <<'EOF'
-              set -Eeuo pipefail
+            "DEPLOY_SHA='$DEPLOY_SHA' bash -s" <<'REMOTE_SCRIPT'
+          set -Eeuo pipefail
 
-              cd ~/notes_app
+          cd ~/notes_app
 
-              PREVIOUS_SHA=$(git rev-parse HEAD)
-              PREVIOUS_RELEASE=$(readlink -f /var/www/notes-app/current)
+          PREVIOUS_SHA=$(git rev-parse HEAD)
+          PREVIOUS_RELEASE=$(readlink -f /var/www/notes-app/current)
 
-              if [ ! -f "/var/www/notes-app/releases/$DEPLOY_SHA/index.html" ]; then
-                echo "New frontend release is incomplete."
-                exit 1
+          if [ ! -f "/var/www/notes-app/releases/$DEPLOY_SHA/index.html" ]; then
+            echo "New frontend release is incomplete."
+            exit 1
+          fi
+
+          rollback() {
+            trap - ERR
+            set +e
+
+            echo "Deployment failed. Restoring previous backend..."
+
+            cd ~/notes_app
+            git checkout --detach "$PREVIOUS_SHA"
+
+            cd backend
+            npm ci
+            npx prisma generate
+            pm2 restart notes-backend
+
+            echo "Restoring previous frontend release..."
+
+            sudo ln -sfn "$PREVIOUS_RELEASE" /var/www/notes-app/current.rollback
+            sudo mv -Tf /var/www/notes-app/current.rollback /var/www/notes-app/current
+
+            echo "Rollback attempted."
+            echo "Previous backend: $PREVIOUS_SHA"
+            echo "Previous frontend: $PREVIOUS_RELEASE"
+          }
+
+          trap rollback ERR
+
+          git fetch origin main
+          git cat-file -e "$DEPLOY_SHA^{commit}"
+          git checkout --detach "$DEPLOY_SHA"
+
+          cd backend
+
+          npm ci
+          npx prisma generate
+
+          pm2 restart notes-backend
+
+          HEALTH_OK=false
+
+          for attempt in $(seq 1 15); do
+            if response=$(curl -fsS http://127.0.0.1:5001/api/health); then
+              if printf '%s' "$response" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"success"' &&
+                 printf '%s' "$response" | grep -Eq '"database"[[:space:]]*:[[:space:]]*"connected"'; then
+                HEALTH_OK=true
+                break
               fi
+            fi
 
-              rollback() {
-                trap - ERR
-                set +e
+            sleep 2
+          done
 
-                echo "Deployment failed. Restoring previous backend..."
+          if [ "$HEALTH_OK" != "true" ]; then
+            echo "Backend health check failed."
+            false
+          fi
 
-                cd ~/notes_app
-                git checkout --detach "$PREVIOUS_SHA"
+          echo "Backend and database health checks passed."
 
-                cd backend
-                npm ci
-                npx prisma generate
-                pm2 restart notes-backend
+          cd /var/www/notes-app
 
-                echo "Restoring previous frontend release..."
-                sudo ln -sfn "$PREVIOUS_RELEASE" /var/www/notes-app/current.rollback
-                sudo mv -Tf /var/www/notes-app/current.rollback /var/www/notes-app/current
+          sudo ln -sfn "releases/$DEPLOY_SHA" current.next
+          sudo mv -Tf current.next current
 
-                echo "Rollback attempted. Previous backend: $PREVIOUS_SHA"
-                echo "Previous frontend: $PREVIOUS_RELEASE"
-              }
+          trap - ERR
 
-              trap rollback ERR
-
-              git fetch origin main
-              git cat-file -e "$DEPLOY_SHA^{commit}"
-              git checkout --detach "$DEPLOY_SHA"
-
-              cd backend
-              npm ci
-              npx prisma generate
-              pm2 restart notes-backend
-
-              HEALTH_OK=false
-
-              for attempt in $(seq 1 15); do
-                if response=$(curl -fsS http://127.0.0.1:5001/api/health); then
-                  if printf '%s' "$response" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"success"' &&
-                     printf '%s' "$response" | grep -Eq '"database"[[:space:]]*:[[:space:]]*"connected"'; then
-                    HEALTH_OK=true
-                    break
-                  fi
-                fi
-
-                sleep 2
-              done
-
-              if [ "$HEALTH_OK" != "true" ]; then
-                echo "Backend health check failed."
-                false
-              fi
-
-              echo "Backend and database health checks passed."
-
-              cd /var/www/notes-app
-
-              sudo ln -sfn "releases/$DEPLOY_SHA" current.next
-              sudo mv -Tf current.next current
-
-              trap - ERR
-
-              echo "Deployment successful."
-              echo "Backend commit: $DEPLOY_SHA"
-              echo "Active frontend: $(readlink -f current)"
-              EOF
+          echo "Deployment successful."
+          echo "Backend commit: $DEPLOY_SHA"
+          echo "Active frontend: $(readlink -f current)"
+          REMOTE_SCRIPT
